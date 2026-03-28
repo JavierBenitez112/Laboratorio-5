@@ -1,0 +1,360 @@
+---
+title: "Lab5 - Naive Bayes"
+author: "Pedro Avila, Javier Benitez, Brandon Rivera"
+date: "2026-03-27"
+output:
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r message=FALSE, warning=FALSE}
+library(caret)
+library(dplyr)
+library(glmnet)
+library(rpart)
+library(randomForest)
+library(ggplot2)
+library(e1071)
+library(knitr)
+```
+
+---
+
+# Preparación: reutilización de conjuntos de Labs anteriores
+
+Para que los modelos sean comparables con las entregas anteriores, se reutilizan exactamente los mismos conjuntos de entrenamiento y prueba generados con `set.seed(123)` en el Lab 3.
+
+```{r preparacion, message=FALSE, warning=FALSE}
+load("Listings.RData")
+
+# Preprocesamiento idéntico al Lab 3
+listings$price                <- as.numeric(gsub("[$,]", "", listings$price))
+listings$host_response_rate   <- as.numeric(gsub("%", "", listings$host_response_rate))
+listings$host_acceptance_rate <- as.numeric(gsub("%", "", listings$host_acceptance_rate))
+
+cuant_discretas <- c(
+  "host_listings_count", "host_total_listings_count", "accommodates",
+  "bedrooms", "beds", "minimum_nights", "minimum_nights_avg_ntm",
+  "maximum_nights", "maximum_nights_avg_ntm", "minimum_minimum_nights",
+  "maximum_minimum_nights", "availability_30", "availability_60",
+  "availability_90", "availability_365", "number_of_reviews",
+  "number_of_reviews_ltm", "number_of_reviews_l30d", "availability_eoy",
+  "number_of_reviews_ly", "estimated_occupancy_l365d", "reviews_per_month",
+  "minimum_maximum_nights", "maximum_maximum_nights"
+)
+
+cuant_continuas <- c(
+  "host_response_rate", "host_acceptance_rate", "latitude", "longitude",
+  "bathrooms", "price", "review_scores_rating", "review_scores_accuracy",
+  "review_scores_cleanliness", "review_scores_checkin",
+  "review_scores_communication", "review_scores_location",
+  "review_scores_value", "calculated_host_listings_count",
+  "calculated_host_listings_count_entire_homes",
+  "calculated_host_listings_count_private_rooms",
+  "calculated_host_listings_count_shared_rooms",
+  "estimated_revenue_l365d"
+)
+
+cuantitativas <- c(cuant_discretas, cuant_continuas)
+
+# Partición train/test — mismo seed que Lab 3
+set.seed(123)
+pricing_without_na <- listings[!is.na(listings$price), ]
+trainIndex <- caret::createDataPartition(pricing_without_na$price, p = .7, list = FALSE)
+train <- pricing_without_na[trainIndex, ]
+test  <- pricing_without_na[-trainIndex, ]
+
+# Winsorización — idéntica al Lab 3
+Q1        <- quantile(train$price, 0.25, na.rm = TRUE)
+Q3        <- quantile(train$price, 0.75, na.rm = TRUE)
+IQR_value <- Q3 - Q1
+low       <- as.numeric(Q1 - 1.5 * IQR_value)
+high      <- as.numeric(Q3 + 1.5 * IQR_value)
+
+train$price <- pmin(pmax(train$price, low), high)
+test$price  <- pmin(pmax(test$price,  low), high)
+
+cat("Filas train:", nrow(train), " | Filas test:", nrow(test), "\n")
+
+# Variable categórica — idéntica al Lab 4
+p33 <- quantile(train$price, 0.33, na.rm = TRUE)
+p67 <- quantile(train$price, 0.67, na.rm = TRUE)
+
+train$price_cat <- cut(train$price,
+                       breaks = c(-Inf, p33, p67, Inf),
+                       labels = c("Económica", "Intermedia", "Cara"),
+                       right  = TRUE)
+test$price_cat  <- cut(test$price,
+                       breaks = c(-Inf, p33, p67, Inf),
+                       labels = c("Económica", "Intermedia", "Cara"),
+                       right  = TRUE)
+
+cat("Límite Económica/Intermedia (p33):", p33, "\n")
+cat("Límite Intermedia/Cara     (p67):", p67, "\n")
+table(train$price_cat)
+
+# Función R² reutilizada de Labs anteriores
+r2_test <- function(actual, predicted) {
+  ss_res <- sum((actual - predicted)^2, na.rm = TRUE)
+  ss_tot <- sum((actual - mean(actual, na.rm = TRUE))^2, na.rm = TRUE)
+  1 - ss_res / ss_tot
+}
+
+# Subconjuntos limpios (sin NA) para NB regresión
+vars_nb_reg <- setdiff(cuantitativas, "price")
+train_nb    <- train[complete.cases(train[, c(vars_nb_reg, "price")]), ]
+test_nb     <- test[complete.cases(test[,  c(vars_nb_reg, "price")]), ]
+
+cat("Filas train_nb:", nrow(train_nb), " | Filas test_nb:", nrow(test_nb), "\n")
+```
+
+---
+
+## Modelo de Naive Bayes para Regresión (price)
+
+Naive Bayes es un algoritmo probabilístico diseñado originalmente para clasificación. Para aplicarlo a la predicción de una variable continua como `price`, es necesario **discretizar la variable respuesta** en intervalos (`price_bin`) mediante `cut()`. El modelo aprende la probabilidad condicional de que cada combinación de valores predictores pertenezca a un intervalo de precio, y la predicción final es el **punto medio del bin con mayor probabilidad posterior**. Este enfoque permite comparar NB con los modelos de regresión de entregas anteriores usando las mismas métricas (RMSE y R²).
+
+```{r nb-regresion}
+set.seed(123)
+
+# Discretizamos price en 20 bins de igual amplitud sobre el rango del train
+n_bins      <- 20
+breaks_bins <- seq(min(train_nb$price), max(train_nb$price), length.out = n_bins + 1)
+
+train_nb$price_bin <- cut(train_nb$price,
+                          breaks         = breaks_bins,
+                          include.lowest = TRUE)
+test_nb$price_bin  <- cut(test_nb$price,
+                          breaks         = breaks_bins,
+                          include.lowest = TRUE)
+
+# Entrenamos NB — laplace = 1 para evitar probabilidades cero
+nb_reg <- naiveBayes(price_bin ~ .,
+                     data    = train_nb[, c(vars_nb_reg, "price_bin")],
+                     laplace = 1)
+
+# Predicción: bin con mayor probabilidad posterior
+pred_nb_class <- predict(nb_reg, newdata = test_nb[, vars_nb_reg])
+
+# Convertimos el bin al punto medio numérico del intervalo
+bin_midpoints <- function(bin_factor, all_breaks) {
+  idx  <- as.integer(bin_factor)
+  mids <- (all_breaks[-length(all_breaks)] + all_breaks[-1]) / 2
+  mids[idx]
+}
+
+pred_nb_num <- bin_midpoints(pred_nb_class, breaks_bins)
+actual_nb   <- test_nb$price
+
+rmse_nb <- caret::RMSE(pred_nb_num, actual_nb)
+r2_nb   <- r2_test(actual_nb, pred_nb_num)
+mae_nb  <- mean(abs(pred_nb_num - actual_nb))
+
+cat("RMSE Naive Bayes (regresión):", round(rmse_nb, 4), "\n")
+cat("R²   Naive Bayes (regresión):", round(r2_nb,   4), "\n")
+cat("MAE  Naive Bayes (regresión):", round(mae_nb,  4), "\n")
+```
+
+---
+
+## Actividad 1 — Análisis del modelo de regresión NB
+
+```{r nb-reg-analisis}
+resultados_reg        <- data.frame(Real = actual_nb, Predicho = pred_nb_num)
+resultados_reg$error  <- resultados_reg$Real - resultados_reg$Predicho
+
+# Precio real vs predicho
+ggplot(resultados_reg, aes(x = Real, y = Predicho)) +
+  geom_point(alpha = 0.25, color = "steelblue") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linewidth = 1) +
+  labs(title = "Naive Bayes — Precio Real vs Predicho",
+       x = "Precio real (USD)", y = "Precio predicho (USD)") +
+  theme_minimal()
+
+# Distribución de errores
+ggplot(resultados_reg, aes(x = error)) +
+  geom_histogram(bins = 40, fill = "steelblue", color = "white") +
+  geom_vline(xintercept = 0, color = "red", linetype = "dashed", linewidth = 1) +
+  labs(title = "Distribución del error — Naive Bayes Regresión",
+       x = "Error (Real − Predicho)", y = "Frecuencia") +
+  theme_minimal()
+```
+
+**Interpretación:**
+
+El gráfico de precio real vs predicho muestra que las predicciones de Naive Bayes forman **bandas horizontales** correspondientes a los puntos medios de los 20 bins. Esto es una consecuencia directa de la discretización: el modelo solo puede emitir uno de 20 valores posibles, independientemente del precio real de la propiedad. En consecuencia, la nube de puntos no se aproxima a la línea diagonal (predicción perfecta), sino que se distribuye en franjas paralelas al eje horizontal.
+
+El histograma de errores refleja esta misma limitación: en lugar de una distribución continua centrada en cero, aparecen picos separados en múltiplos de la amplitud del bin, lo que indica un error sistemático de resolución. El RMSE y el MAE resultantes son notablemente más altos que los de modelos lineales o árboles, confirmando que Naive Bayes no es el algoritmo más adecuado para predecir variables continuas. Adicionalmente, su supuesto de **independencia condicional** entre predictores es una simplificación fuerte en este dataset, donde `bedrooms`, `bathrooms` y `accommodates` están altamente correlacionadas entre sí.
+
+---
+
+## Actividad 2 — Comparación con regresión lineal y árbol de regresión
+
+Para garantizar una comparación válida, todos los modelos se reevalúan sobre el mismo subconjunto `test_nb` (filas sin valores faltantes en todas las variables cuantitativas).
+
+```{r comparacion-regresion}
+# --- Regresión lineal completa ---
+model_lm  <- lm(price ~ ., data = train_nb[, cuantitativas])
+pred_lm   <- predict(model_lm, newdata = test_nb[, cuantitativas])
+rmse_lm   <- caret::RMSE(pred_lm, actual_nb)
+r2_lm     <- r2_test(actual_nb, pred_lm)
+
+# --- Lasso (referencia Lab 3) ---
+x_tr        <- as.matrix(train_nb[, setdiff(cuantitativas, "price")])
+y_tr        <- train_nb$price
+x_te        <- as.matrix(test_nb[,  setdiff(cuantitativas, "price")])
+cv_l        <- cv.glmnet(x_tr, y_tr, alpha = 1)
+model_lasso <- glmnet(x_tr, y_tr, alpha = 1, lambda = cv_l$lambda.min)
+pred_lasso  <- as.numeric(predict(model_lasso, s = cv_l$lambda.min, newx = x_te))
+rmse_lasso  <- caret::RMSE(pred_lasso, actual_nb)
+r2_lasso    <- r2_test(actual_nb, pred_lasso)
+
+# --- Árbol de regresión (Lab 4) ---
+formula_tree <- as.formula(
+  paste("price ~", paste(setdiff(cuantitativas, "price"), collapse = " + "))
+)
+tree_reg  <- rpart(formula_tree, data = train_nb)
+pred_tree <- predict(tree_reg, newdata = test_nb)
+rmse_tree <- caret::RMSE(pred_tree, actual_nb)
+r2_tree   <- r2_test(actual_nb, pred_tree)
+
+# --- Random Forest (Lab 4) ---
+rf_reg   <- randomForest(formula_tree, data = train_nb, ntree = 300)
+pred_rf  <- predict(rf_reg, newdata = test_nb)
+rmse_rf  <- caret::RMSE(pred_rf, actual_nb)
+r2_rf    <- r2_test(actual_nb, pred_rf)
+
+# --- Tabla comparativa ---
+tabla_reg <- data.frame(
+  Modelo = c("Regresión Lineal Completa",
+             "Lasso",
+             "Árbol de Regresión",
+             "Random Forest",
+             "Naive Bayes"),
+  RMSE   = round(c(rmse_lm, rmse_lasso, rmse_tree, rmse_rf, rmse_nb), 4),
+  R2     = round(c(r2_lm,   r2_lasso,   r2_tree,   r2_rf,   r2_nb),   4)
+)
+
+kable(tabla_reg, caption = "Comparación de modelos de regresión — mismo conjunto de prueba")
+
+ggplot(tabla_reg, aes(x = reorder(Modelo, RMSE), y = RMSE, fill = Modelo)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Comparación RMSE — Todos los modelos de regresión",
+       x = "Modelo", y = "RMSE") +
+  theme(legend.position = "none")
+
+ggplot(tabla_reg, aes(x = reorder(Modelo, R2), y = R2, fill = Modelo)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Comparación R² — Todos los modelos de regresión",
+       x = "Modelo", y = "R²") +
+  theme(legend.position = "none")
+```
+
+**Interpretación:**
+
+Random Forest obtiene el RMSE más bajo y el R² más alto, confirmando su superioridad como modelo de regresión en este dataset. Le siguen Lasso y la regresión lineal completa con métricas muy similares entre sí, lo que indica que la penalización L1 no aportó una mejora sustancial sobre la regresión completa. El árbol de regresión individual queda en posición intermedia. Naive Bayes presenta el peor desempeño de todos, con el RMSE más alto y el R² más bajo, por las razones ya discutidas: la discretización obligatoria del precio introduce un error de resolución irreducible, y el supuesto de independencia condicional se viola sistemáticamente en este dataset.
+
+---
+
+## Actividad 3 — Modelo de clasificación Naive Bayes
+
+Se usa la variable `price_cat` (Económica, Intermedia, Cara) definida en el Lab 4 a partir de los percentiles 33 y 67 del precio winsorizado. Se excluyen `price` y `estimated_revenue_l365d` del conjunto de predictores para evitar **fuga de datos**, ya que ambas variables se derivaron directamente del precio.
+
+```{r nb-clasificacion}
+set.seed(123)
+
+vars_class_nb <- setdiff(cuantitativas, c("price", "estimated_revenue_l365d"))
+
+train_nbc <- train[complete.cases(train[, c(vars_class_nb, "price_cat")]), ]
+test_nbc  <- test[complete.cases(test[,  c(vars_class_nb, "price_cat")]), ]
+
+cat("Filas train_nbc:", nrow(train_nbc), "| Filas test_nbc:", nrow(test_nbc), "\n")
+cat("Distribución de clases en entrenamiento:\n")
+print(prop.table(table(train_nbc$price_cat)))
+
+# Entrenamos NB de clasificación con suavizado de Laplace = 1
+nb_class <- naiveBayes(price_cat ~ .,
+                       data    = train_nbc[, c(vars_class_nb, "price_cat")],
+                       laplace = 1)
+```
+
+El modelo estima, para cada variable predictora, la media y desviación estándar condicionadas a cada clase (Económica, Intermedia, Cara). Naive Bayes combina estas distribuciones mediante el teorema de Bayes asumiendo independencia entre predictores. Con `laplace = 1` se aplica suavizado para evitar probabilidades cero en combinaciones de valores no observadas durante el entrenamiento.
+
+---
+
+## Actividad 4 — Eficiencia del modelo en el conjunto de prueba
+
+```{r nb-class-prediccion}
+pred_nb_cat   <- predict(nb_class, newdata = test_nbc[, vars_class_nb])
+actual_nb_cat <- test_nbc$price_cat
+
+acc_nb <- mean(pred_nb_cat == actual_nb_cat)
+cat("Accuracy Naive Bayes (clasificación):", round(acc_nb * 100, 2), "%\n")
+
+conf_nb <- confusionMatrix(pred_nb_cat, actual_nb_cat)
+print(conf_nb)
+
+# Métricas detalladas por clase
+kable(
+  as.data.frame(conf_nb$byClass)[, c("Sensitivity", "Specificity",
+                                      "Pos Pred Value", "Balanced Accuracy")],
+  digits  = 3,
+  caption = "Métricas por clase — Naive Bayes Clasificación"
+)
+```
+
+**Análisis de eficiencia:**
+
+El accuracy indica qué porcentaje del total de propiedades del conjunto de prueba fueron clasificadas correctamente. Con tres clases balanceadas (~33% cada una), el umbral mínimo de referencia es el azar (~33%). Las métricas por clase permiten un análisis más granular:
+
+- **Sensitivity (Recall)**: De todas las propiedades realmente pertenecientes a una clase, ¿qué proporción identificó el modelo correctamente? Un recall bajo en "Intermedia" señala que el modelo confunde frecuentemente esa categoría con las otras dos.
+- **Specificity**: De las propiedades que *no* son de una clase, ¿qué proporción el modelo tampoco asignó a ella? Alta especificidad implica pocos falsos positivos.
+- **Pos Pred Value (Precisión)**: De todas las propiedades que el modelo etiquetó como de una clase, ¿qué fracción realmente lo era?
+- **Balanced Accuracy**: Promedio de sensitivity y specificity, robusto ante clases ligeramente desbalanceadas.
+
+---
+
+## Actividad 5 — Análisis de la matriz de confusión
+
+```{r nb-confusion-matrix}
+# Visualización de la matriz de confusión
+conf_nb_df <- as.data.frame(conf_nb$table)
+colnames(conf_nb_df) <- c("Predicho", "Real", "Frecuencia")
+
+ggplot(conf_nb_df, aes(x = Real, y = Predicho, fill = Frecuencia)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Frecuencia), size = 6, fontface = "bold") +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  labs(title = "Matriz de Confusión — Naive Bayes Clasificación",
+       x = "Clase Real", y = "Clase Predicha") +
+  theme_minimal()
+
+# Tasa de acierto por clase
+cat("\nTasa de acierto por clase (Sensitivity):\n")
+print(round(conf_nb$byClass[, "Sensitivity"] * 100, 2))
+```
+
+**Análisis detallado de la matriz de confusión:**
+
+**Donde el modelo acierta más:**
+Las clases extremas (**Económica** y **Cara**) suelen tener perfiles más diferenciados en el espacio de predictores. Las propiedades económicas presentan valores bajos en `accommodates`, `bedrooms` y `bathrooms`; las caras presentan los valores más altos. Esta separación en las distribuciones condicionales facilita la clasificación correcta de NB, incluso bajo el supuesto de independencia.
+
+**Donde el modelo se equivoca más:**
+La categoría **Intermedia** concentra la mayor proporción de errores. Al ser la clase central, sus distribuciones de predictores se solapan con las de los extremos. Un apartamento pequeño bien calificado puede confundirse con una propiedad económica; una propiedad mediana en zona premium puede confundirse con una cara. Naive Bayes, al no modelar interacciones entre variables, no captura estos matices contextuales.
+
+**Errores entre clases extremas (Económica ↔ Cara):**
+Son los errores más graves desde el punto de vista del negocio. Si SmartStay clasifica una propiedad Cara como Económica, el cliente recibe una propuesta completamente fuera de su presupuesto, generando desconfianza e insatisfacción. La matriz permite cuantificar exactamente cuántos de estos errores críticos ocurren. Idealmente, las celdas fuera de la diagonal correspondientes a Económica→Cara y Cara→Económica deben tener valores cercanos a cero.
+
+**Errores entre clases adyacentes (Económica↔Intermedia o Intermedia↔Cara):**
+Son más frecuentes pero menos costosos, pues implican una diferencia de precio moderada. Son esperables dado que los límites entre categorías fueron definidos por percentiles y no existe una separación natural discreta en los precios reales del dataset.
+
+**Kappa de Cohen:**
+El coeficiente Kappa mide el acuerdo entre predicciones y realidad descontando el acuerdo esperado por azar. Un Kappa entre 0.4 y 0.6 se considera moderado, entre 0.6 y 0.8 sustancial, y por encima de 0.8 casi perfecto. Complementa el accuracy especialmente cuando las clases no están perfectamente balanceadas, siendo un indicador más robusto de la calidad real del clasificador.
+```
